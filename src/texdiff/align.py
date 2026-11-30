@@ -265,6 +265,7 @@ def _align_plain(old: list[Node], new: list[Node]) -> list[Edit]:
     )
     edits = _post_pass_rescue(edits, _pair)
     edits = _sibling_swap_rescue(edits, _pair)
+    edits = _delete_shift_rescue(edits)
     edits = _table_keyed_pair_rescue(edits, _pair)
     edits = _hoist_table_head_inserts(edits)
     return edits
@@ -719,6 +720,78 @@ def _sibling_swap_rescue(edits: list[Edit], _pair) -> list[Edit]:
 # forced pairing is a guess. Exact-match only: ``group:..anchor``
 # and ``macro:sectioning:title`` signatures DO carry anchors.
 _RESCUE_PLAIN_SIGS = ("text", "group", "env", "macro:label")
+
+
+def _delete_shift_rescue(edits: "list[Edit]") -> "list[Edit]":
+    """Un-shift positional pairings that a DELETED sibling caused.
+
+    A deleted sibling item (a removed list entry / macro invocation)
+    shifts every following wildcard-signature node by one: the
+    sequence aligner then pairs the REMOVED old item's nodes with the
+    KEPT new item's nodes as Modify runs, while the kept item's
+    byte-identical old-side twin lands right after as a Delete run.
+    Rendering that reads as one merged word-diffed row plus a struck
+    duplicate of the kept row - the reviewer sees phantom change and
+    cannot see the real deletion's extent.
+
+    Signature of the mispairing: a run of Match/Modify pairs
+    immediately followed by an equally long Delete run whose old-side
+    texts equal the run's new-side texts element-for-element. Every
+    run item is then an unchanged fragment seen one position late:
+    re-emit the run's old sides as deletes and the delete run's old
+    sides as matches - the removed item renders wholesale (struck,
+    delimiters intact) and the kept item stays untouched.
+
+    Requiring at least one Modify keeps an all-Match run (whose
+    transform would render byte-identically either way) from
+    triggering the rescue at all.
+    """
+
+    def new_text(e):
+        node = getattr(e, "new", None) or getattr(e, "node", None)
+        return getattr(node, "text", None)
+
+    def old_node(e):
+        return getattr(e, "old", None) or getattr(e, "node", None)
+
+    out: "list[Edit]" = []
+    i = 0
+    n = len(edits)
+    while i < n:
+        # a Delete run at j, preceded by Match/Modify pairs: the last
+        # len(dels) of them are the shifted fragment when elementwise
+        # equal - the whole preceding run can be far longer (every
+        # unchanged paragraph up to the deleted item Matches too)
+        j = i
+        if (
+            type(edits[j]).__name__ == "Delete"
+            and j > 0
+            and type(edits[j - 1]).__name__ in ("Match", "Modify")
+        ):
+            k = j
+            while k < n and type(edits[k]).__name__ == "Delete":
+                k += 1
+            dels = edits[j:k]
+            lo = j - len(dels)
+            tail = edits[lo:j] if lo >= 0 else []
+            if (
+                tail
+                and all(type(e).__name__ in ("Match", "Modify") for e in tail)
+                and any(type(e).__name__ == "Modify" for e in tail)
+                and all(
+                    new_text(tail[x]) is not None
+                    and dels[x].old.text == new_text(tail[x])
+                    for x in range(len(tail))
+                )
+            ):
+                out = out[:lo]
+                out.extend(Delete(old=old_node(e)) for e in tail)
+                out.extend(Match(node=d.old) for d in dels)
+                i = k
+                continue
+        out.append(edits[i])
+        i += 1
+    return out
 
 
 def _post_pass_rescue(edits: list[Edit], _pair) -> list[Edit]:

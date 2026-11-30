@@ -306,3 +306,115 @@ class TestAppendedClause:
         # stays plain, and the paragraph break survives
         assert "\\DIFdel{(" in out
         assert re.search(r"filtering\\DIFdel\{\)\}\.", out)
+
+
+class TestDeletedStorageMacroRow:
+    r"""Removing one row of a storage-macro list (the OI open-issues table).
+
+    ``\\OI{label}{description}{due}``-style macros do not typeset at
+    the call site - they store their arguments (pgfkeys) for a
+    deferred ``\\OIlist`` render. Block colour markers around the
+    call colour nothing at the point where the row actually
+    renders: the markup must travel INSIDE the brace arguments, or
+    the deleted row appears in plain black next to its kept
+    sibling (v0.2.x symptom on adpp-aux-data-spec).
+    """
+
+    OLD = (
+        "\\begin{document}\n"
+        "Version 2.1 of the document.\n\n"
+        "\\OI{\\hypertarget{oi1}{\\textbf{01}}}{The definition of dynamic "
+        "model data is currently finalised. Here we make a number of "
+        "assumption on the expected future files.}{End of March 2026 or v3}"
+        "\n\n"
+        "\\OI{\\hypertarget{oi2}{\\textbf{02}}}{The latency of externally "
+        "provided auxiliary data needs to be consolidated by test "
+        "implementation.}{End of March 2026 or v3}\n\n"
+        "\\OIlist\n\n"
+        "\\end{document}\n"
+    )
+    NEW = (
+        "\\begin{document}\n"
+        "Version 3.0 of the document.\n\n"
+        "\\OI{\\hypertarget{oi2}{\\textbf{02}}}{The latency of externally "
+        "provided auxiliary data needs to be consolidated by test "
+        "implementation.}{End of March 2026 or v3}\n\n"
+        "\\OIlist\n\n"
+        "\\end{document}\n"
+    )
+
+    def test_marks_travel_inside_brace_arguments(self):
+        out = diff_documents(self.OLD, self.NEW, inject_preamble=False).marked_up
+        # markup opens INSIDE the deleted invocation's first brace
+        # argument - block markers around the whole call would colour
+        # nothing after the pgfkeys storage
+        assert "\\OI{\\DIFdelbegin \\hypertarget{oi1}" in out
+        # LR-safe prose argument strikes as one \DIFdel, the plain
+        # date argument likewise
+        assert "{\\DIFdel{The definition of dynamic model data" in out
+        assert "\\DIFdel{End of March 2026 or v3}" in out
+
+    def test_kept_sibling_row_stays_plain(self):
+        out = diff_documents(self.OLD, self.NEW, inject_preamble=False).marked_up
+        # the kept row renders byte-identically - deleted content is
+        # never word-diffed INTO the surviving invocation
+        assert (
+            "\\OI{\\hypertarget{oi2}{\\textbf{02}}}{The latency of externally "
+            "provided auxiliary data needs to be consolidated by test "
+            "implementation.}{End of March 2026 or v3}" in out
+        )
+
+    def test_row_not_lost_not_duplicated_not_commented(self):
+        out = diff_documents(self.OLD, self.NEW, inject_preamble=False).marked_up
+        # exactly two \OI invocations: the struck deleted row and the
+        # kept one - the old row must not vanish silently
+        assert out.count("\\OI{") == 2
+        # and the deferred render stays live: the invocation is not
+        # commented out behind %DIFDELCMD
+        assert not re.search(r"%DIFDELCMD[^%\n]*\\OI", out)
+        assert "\\OIlist" in out
+
+
+class TestDeletedReferenceMacro:
+    r"""Lookup macros keep their arguments verbatim when deleted.
+
+    ``\\hyperlink{key}{text}`` / ``\\label{key}`` arguments are keys:
+    markup inside the FIRST group renames the target and breaks the
+    lookup. Deleting such an invocation must fall back to the block
+    treatment - colour only, arguments untouched.
+    """
+
+    OLD = (
+        "\\begin{document}\n"
+        "Version 2.1 of the document.\n\n"
+        "\\hyperlink{oi1}{The definition of dynamic model data is "
+        "currently finalised.}{End of March 2026 or v3}\n\n"
+        "\\hyperlink{oi2}{The latency of externally provided data needs "
+        "consolidation.}{End of March 2026 or v3}\n\n"
+        "\\end{document}\n"
+    )
+    NEW = (
+        "\\begin{document}\n"
+        "Version 3.0 of the document.\n\n"
+        "\\hyperlink{oi2}{The latency of externally provided data needs "
+        "consolidation.}{End of March 2026 or v3}\n\n"
+        "\\end{document}\n"
+    )
+
+    def test_no_markup_inside_key_groups(self):
+        out = diff_documents(self.OLD, self.NEW, inject_preamble=False).marked_up
+        # the deleted invocation's arguments survive byte-identically:
+        # no \DIFdel / \sout may touch the key or ride along inside
+        # the braces
+        assert "\\hyperlink{oi1}{The definition of dynamic model data is " \
+            "currently finalised.}{End of March 2026 or v3}" in out
+        assert not re.search(r"DIF\w+\}?{?\\?s?o?u?t?{?oi1", out)
+        assert "\\DIFdel{oi1}" not in out
+        assert "\\sout{oi1}" not in out
+
+    def test_kept_row_stays_plain(self):
+        out = diff_documents(self.OLD, self.NEW, inject_preamble=False).marked_up
+        assert (
+            "\\hyperlink{oi2}{The latency of externally provided data "
+            "needs consolidation.}{End of March 2026 or v3}" in out
+        )

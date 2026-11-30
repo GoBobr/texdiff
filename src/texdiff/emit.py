@@ -1256,6 +1256,9 @@ def _wrap_node(node: Node, markup: LatexdiffMarkup, added: bool) -> str:
                 return pad_l + _wrap(core, markup.add_open, markup.add_close) + pad_r
             return pad_l + _wrap(core, markup.del_open, markup.del_close) + pad_r
         if added:
+            marked = _mark_invocation(node.text, added=True)
+            if marked is not None:
+                return marked
             body = _mark_added_listings(node.text)
             body = _mark_heading_args_in_run(body)
             return f"{markup.block_add_open}{body}{markup.block_add_close}"
@@ -1269,11 +1272,134 @@ def _wrap_node(node: Node, markup: LatexdiffMarkup, added: bool) -> str:
             # (%DIFDELCMD), invisible in the output, reviewable in
             # the source.
             return _comment_out(node.text)
+        marked = _mark_invocation(node.text, added=False)
+        if marked is not None:
+            return marked
         return f"{markup.block_del_open}{node.text}{markup.block_del_close}"
     if added:
         body = _mark_heading_args_in_run(node.text)
         return _wrap(body, markup.add_open, markup.add_close)
     return _wrap(node.text, markup.del_open, markup.del_close)
+
+
+# macros whose brace arguments must never carry diff markup: the
+# arguments are keys, file paths, dimensions or link targets - a
+# marked-up value breaks the lookup (a struck \label{key} renames
+# the label, a waved file name is no file name)
+_INVOCATION_EXCLUDED_MACROS = {
+    "label", "ref", "pageref", "eqref", "autoref", "cref", "Cref",
+    "vref", "cite", "citet", "citep", "citealp", "citeauthor",
+    "citeyear", "citealt", "textcite", "parencite", "input",
+    "include", "includegraphics", "usepackage", "requirepackage",
+    "documentclass", "hyperlink", "hypertarget", "href", "url",
+    "path", "index", "glossary", "newcommand", "renewcommand",
+    "providecommand", "newenvironment", "renewenvironment", "def",
+    "let", "pgfkeys", "setcounter", "addtocounter", "stepcounter",
+    "refstepcounter", "setlength", "addtolength", "vspace", "hspace",
+    "phantom", "hphantom", "vphantom", "bibliography",
+    "bibliographystyle", "addbibresource", "lstinputlisting",
+    "verbatiminput", "graphicspath", "addcontentsline",
+}
+
+_INVOCATION_HEAD_RE = re.compile(r"\s*(\\[a-zA-Z]+\*?)")
+
+
+def _split_invocation_groups(rest: str) -> "list[str] | None":
+    """Top-level brace groups of ``rest``; None for any other content.
+
+    An invocation eligible for argument markup is a macro name
+    followed by NOTHING but brace groups and whitespace - no
+    optional ``[..]`` arguments, no trailing commands, no stray
+    text. Anything else keeps the ordinary block treatment.
+    """
+    groups: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        if rest[i].isspace():
+            i += 1
+            continue
+        if rest[i] != "{" or "\\" in rest[max(0, i - 1):i]:
+            return None
+        depth = 0
+        j = i
+        while j < n:
+            if rest[j] == "{" and rest[j - 1] != "\\":
+                depth += 1
+            elif rest[j] == "}" and rest[j - 1] != "\\":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth != 0:
+            return None
+        groups.append(rest[i + 1 : j])
+        i = j + 1
+    return groups
+
+
+def _mark_invocation(text: str, added: bool) -> str | None:
+    """Markup a storage-macro invocation INSIDE its brace arguments.
+
+    ``\OI{..}{..}{..}``-style macros do not typeset at the call site:
+    they store their arguments (pgfkeys, tocs_saved content) for a
+    ``\OIlist``-style deferred render. Block markers around the
+    whole call colour nothing - the invocation typesets no text
+    where it stands, and the row its arguments produce renders
+    unmarked. The markup must travel inside the brace arguments:
+    LR-safe prose strikes as one ``\\DIFdel{..}``; mixed content
+    strikes word per ```\\sout`` (ulem cannot strike a control
+    word) with verbatim structural tokens keeping the region
+    colour only - the degraded colour fallback AGENTS sanctions
+    for un-strikable fragments.
+
+    Returns ``None`` when the text is not a bare invocation (macro
+    plus brace groups only), carries math/comments/environments,
+    or the macro takes key-like arguments (``\\label``, ``\\ref``)
+    whose marked-up values would break lookups - the caller then
+    keeps the ordinary block markup.
+    """
+    if "$" in text or "%" in text or "\\begin" in text or "\\end" in text:
+        return None
+    from .textdiff import tokenize
+    m = _INVOCATION_HEAD_RE.match(text)
+    if not m:
+        return None
+    macro = m.group(1)
+    if macro[1:].rstrip("*") in _INVOCATION_EXCLUDED_MACROS:
+        return None
+    groups = _split_invocation_groups(text[m.end() :]) or []
+    if len(groups) < 2:
+        return None
+    pad_l = text[: len(text) - len(text.lstrip())]
+    pad_r = text[len(text.rstrip()) :]
+    inline_open, inline_close = (
+        ("\\DIFadd{", "}") if added else ("\\DIFdel{", "}")
+    )
+    color_open = "\\DIFaddbegin " if added else "\\DIFdelbegin "
+    color_close = "\\DIFaddend{}" if added else "\\DIFdelend{}"
+    strike = "\\uwave" if added else "\\sout"
+    out = [macro]
+    for g in groups:
+        if _is_safe_inline(g):
+            out.append("{" + inline_open + g + inline_close + "}")
+            continue
+        pieces = []
+        for tok in tokenize(g):
+            if (
+                not tok.strip()
+                or tok.startswith("\\")
+                or "{" in tok
+                or "}" in tok
+            ):
+                # whitespace, control words and brace structure stay
+                # verbatim: ulem cannot strike them, they keep the
+                # region colour only
+                pieces.append(tok)
+            else:
+                pieces.append(f"{strike}{{{tok}}}")
+        out.append("{" + color_open + "".join(pieces) + color_close + "}")
+    return pad_l + "".join(out) + pad_r
 
 
 # matches a whole verbatim-like environment span (begin..end) inside
@@ -1869,6 +1995,66 @@ _SAFE_ROWCOLOR_DECOR_RE = re.compile(
 )
 
 
+# node kinds whose adjacent same-side deletions/insertions form one
+# logical fragment run: a macro, its argument groups and glue text
+# belong to the same markup region (e.g. ``\hyperlink{..}{..}``).
+# Rows and environments keep their identity - row pairing and the
+# verbatim/tabular policies key off the node kind.
+_FRAGMENT_KINDS = {"text", "macro", "group"}
+
+
+def _coalesce_fragments(edits: list[Edit]) -> list[Edit]:
+    """Merge adjacent fragment-only Delete/Insert runs of one side.
+
+    ``render()`` coalesces only the *top-level* edit list; the inner
+    scripts of recursed regions (``_render_recursed`` ->
+    ``_render_row_region``) never see that pass. A logical deletion
+    split across node boundaries inside such a region then marks up
+    each fragment separately: the bare ``\hyperlink`` macro takes
+    block markers around itself while its argument groups get their
+    own \\DIFdel{..} wrappers - the macro is burst apart from its
+    arguments and TeX aborts with ``Argument of \\DIFdel has an
+    extra }`` while scanning the argument. One merged region per
+    fragment run keeps the arity intact (same reasoning as
+    :func:`_coalesce`, minus the row/env handling so table row
+    pairing and verbatim policies stay untouched).
+    """
+    out: list[Edit] = []
+    run: list[Node] = []
+    side: type | None = None  # Delete or Insert, once the run is open
+
+    def flush() -> None:
+        nonlocal run, side
+        if run:
+            node = _merge_nodes(run)
+            if side is Insert:
+                out.append(Insert(new=node))
+            else:
+                out.append(Delete(old=node))
+            run, side = [], None
+
+    for e in edits:
+        if isinstance(e, Delete):
+            node = e.old
+        elif isinstance(e, Insert):
+            node = e.new
+        else:
+            flush()
+            out.append(e)
+            continue
+        if node.kind not in _FRAGMENT_KINDS or (
+            side is not None and side is not type(e)
+        ):
+            flush()
+        if node.kind in _FRAGMENT_KINDS:
+            run.append(node)
+            side = type(e)
+        else:
+            out.append(e)
+    flush()
+    return out
+
+
 def _render_recursed(edit: Modify, markup: LatexdiffMarkup) -> str:
     """Render a recursed Modify: wrapper + inner script + wrapper."""
     wrapped = _wrappers(edit.old)
@@ -1884,7 +2070,7 @@ def _render_recursed(edit: Modify, markup: LatexdiffMarkup) -> str:
     # phrase and its twin can straddle a macro inside the recursed
     # body, e.g. ...schema} + \sphinxhyphen{} + driven writer...)
     rendered = _render_row_region(
-        _hoist_repeated_phrases(edit.inner or []), markup
+        _hoist_repeated_phrases(_coalesce_fragments(edit.inner or [])), markup
     )
     # the parse absorbs a longtable tail (``\endfoot\endlastfoot``)
     # into the first data row node's text; when the surrounding
